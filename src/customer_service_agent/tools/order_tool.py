@@ -23,6 +23,7 @@ class OrderRecord:
     eta: str
     tracking_number: str | None = None
     paid: bool = True
+    amount_fen: int | None = None
 
 
 class OrderRepository(Protocol):
@@ -33,8 +34,9 @@ class DemoOrderRepository:
     """Local demo adapter. Replace it with an HTTP/database adapter in production."""
 
     _orders = {
+        "ORDER-1004": OrderRecord("待发货", "暂无物流", "等待商家发货", amount_fen=2900),
         "ORDER-1001": OrderRecord(
-            "已发货", "顺丰 SF123456789", "预计 2 个工作日内送达", "SF123456789"
+            "已发货", "顺丰 SF123456789", "预计 2 个工作日内送达", "SF123456789", amount_fen=12900
         ),
         "ORDER-1002": OrderRecord("待付款", "暂无物流", "付款后 24 小时内安排发货", paid=False),
         "ORDER-1003": OrderRecord(

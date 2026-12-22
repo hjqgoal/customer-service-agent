@@ -287,6 +287,7 @@ def build_customer_service_agent(
             specialist_tools,
             customer_profiles,
             rag_service=multi_rag_service,
+            builtin_order_source=multi_rag_service is not None,
         )
 
     # 不能如上写成 tools = tools or None，因为这会代表创建一个没tool的agent

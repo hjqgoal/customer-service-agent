@@ -213,7 +213,8 @@ def build_env(
         "after_sales": [
             fixture["lookup_policy"],
             build_rag_search_tool(rag),
-            *build_after_sales_tools(settings, orders=orders),
+            # 历史评测含数据库提交后崩溃的故障注入，仅隔离夹具重放旧契约。
+            *build_after_sales_tools(settings, orders=orders, fixture_replay=True),
         ],
     }
     if customize is not None:

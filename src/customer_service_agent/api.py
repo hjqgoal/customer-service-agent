@@ -17,6 +17,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from customer_service_agent.agent import CustomerServiceAgent, build_customer_service_agent
 from customer_service_agent.config import Settings, get_settings
+from customer_service_agent.customer_api import chat_identity
+from customer_service_agent.customer_api import router as customer_router
 from customer_service_agent.logging_config import configure_logging
 from customer_service_agent.memory import CustomerProfile
 from customer_service_agent.model_factory import ModelConfigError
@@ -87,6 +89,7 @@ app = FastAPI(
     version="0.2.0",
     lifespan=lifespan,
 )
+app.include_router(customer_router)
 
 
 def _error_response(request: Request, status_code: int, code: str, message: str) -> JSONResponse:
@@ -217,13 +220,19 @@ def readiness(
 async def chat(
     request: ChatRequest,
     http_request: Request,
+    authenticated: Annotated[str | None, Depends(chat_identity)],
     agent: Annotated[AgentService, Depends(get_agent)],
 ) -> ChatResponse:
+    user = request.user_id
+    if authenticated is not None:
+        if user is not None and user != authenticated:
+            raise HTTPException(403, "请求身份与登录身份不一致")
+        user = authenticated
     # 单/多 Agent 服务提供同一个 aask 接口，具体模式由 AGENT_MODE 在工厂中决定。
     return await agent.aask(
         request.message,
         session_id=request.session_id,
-        user_id=request.user_id,
+        user_id=user,
         include_trace=False,
         # 未显式提供业务请求 ID 时，使用响应头可见的 ID，异常后也能据此重试。
         request_id=request.request_id or http_request.state.request_id,

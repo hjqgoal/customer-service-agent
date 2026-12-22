@@ -4,12 +4,13 @@ import json
 from dataclasses import asdict
 
 from langchain.agents import create_agent
-from langchain.tools import tool
+from langchain.tools import ToolRuntime, tool
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.tools import BaseTool
 
 from customer_service_agent.config import Settings
 from customer_service_agent.memory import AgentContext, CustomerProfileRepository
+from customer_service_agent.multi_agent.order_facts import owned_order
 from customer_service_agent.multi_agent.prompts import (
     SPECIALIST_BASE_PROMPT,
     SPECIALIST_PROMPTS,
@@ -21,7 +22,6 @@ from customer_service_agent.rag.service import RAGService
 from customer_service_agent.skills import SkillRegistry
 from customer_service_agent.tools.after_sales_tool import build_after_sales_tools
 from customer_service_agent.tools.logistics_tool import build_logistics_tool
-from customer_service_agent.tools.order_tool import DEFAULT_ORDER_REPOSITORY
 from customer_service_agent.tools.policy_tool import build_policy_lookup_tool
 from customer_service_agent.tools.profile_tool import build_customer_profile_tools
 from customer_service_agent.tools.rag_tool import build_rag_search_tool
@@ -51,10 +51,10 @@ def build_specialist_tools(
     profiles: CustomerProfileRepository,
 ) -> dict[AgentName, list[BaseTool]]:
     @tool
-    def lookup_order(order_id: str) -> str:
+    def lookup_order(order_id: str, runtime: ToolRuntime[AgentContext]) -> str:
         """查询演示订单，返回结构化订单状态、支付标记和运单号。"""
         number = order_id.strip().upper()
-        record = DEFAULT_ORDER_REPOSITORY.get(number)
+        record = owned_order(settings, runtime.context.user_id, number)
         return json.dumps(
             {
                 "source": "demo",
@@ -70,7 +70,7 @@ def build_specialist_tools(
     # 让这两个 Agent 检索知识库会把另一笔订单的商品和轨迹混进来。知识库只留给售后查政策。
     return {
         "order": [lookup_order, *build_customer_profile_tools(profiles)],
-        "logistics": [build_logistics_tool()],
+        "logistics": [build_logistics_tool(settings=settings)],
         "after_sales": [
             build_policy_lookup_tool(),
             build_rag_search_tool(rag),

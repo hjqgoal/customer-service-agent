@@ -48,6 +48,19 @@ class Settings(BaseSettings):
     agent_verbose: bool = False
     # multi 为新版协作系统；single 保留原版，便于学习和效果对照。
     agent_mode: Literal["single", "multi"] = "multi"
+    order_fast_path: bool = True
+    request_budget_seconds: float = Field(default=120, gt=0, le=600)
+    draft_ttl_seconds: int = Field(default=600, ge=1, le=3600)
+    # 本地教学用的用户令牌与订单归属；线上应分别来自身份服务和订单系统。
+    customer_tokens: dict[str, SecretStr] = Field(default_factory=dict)
+    demo_order_owners: dict[str, str] = Field(
+        default_factory=lambda: {
+            "ORDER-1001": "default",
+            "ORDER-1002": "default",
+            "ORDER-1003": "customer-b",
+            "ORDER-1004": "default",
+        }
+    )
     multi_agent_max_concurrency: int = Field(default=3, ge=1, le=12)
     multi_agent_task_timeout_seconds: float = Field(default=45.0, gt=0, le=300)
     multi_agent_max_attempts: int = Field(default=2, ge=1, le=3)

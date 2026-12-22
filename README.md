@@ -262,3 +262,4 @@ python -m customer_service_agent.evaluation.cli validate
 11. `tests/`：如何在不访问真实模型的情况下测试 Agent。
 
 生产部署前仍需完成的工作见 `docs/production-readiness.md`。
+订单查询和售后的最新演练：[两单查询、请求预算与绑定确认](docs/order-journey.md)。

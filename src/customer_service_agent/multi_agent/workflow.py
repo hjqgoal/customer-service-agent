@@ -7,7 +7,7 @@ Supervisor 决定“做什么”，图决定“何时执行”。每次调度只
 import asyncio
 import json
 import logging
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -19,6 +19,13 @@ from openai import APIConnectionError, APITimeoutError, InternalServerError, Rat
 from customer_service_agent.agent import _final_answer, _format_intermediate_steps, _message_text
 from customer_service_agent.config import Settings
 from customer_service_agent.memory import AgentContext, CustomerProfileRepository
+from customer_service_agent.multi_agent.budget import model_slot
+from customer_service_agent.multi_agent.order_facts import (
+    OrderFact,
+    comparison_orders,
+    explicit_orders,
+    owned_order,
+)
 from customer_service_agent.multi_agent.prompts import PLANNER_PROMPT, SYNTHESIS_PROMPT
 from customer_service_agent.multi_agent.state import (
     AgentTask,
@@ -63,6 +70,7 @@ class CollaborationWorkflow:
         self.model = model
         self.specialists = specialists
         self.profiles = profiles
+        self.fast_orders = False  # 工厂仅在使用内置演示数据源时启用，不绕过注入的工具。
         # 所有会话共用限流器，避免 10 个用户请求各启动 3 个模型调用。
         self.semaphore = asyncio.Semaphore(settings.multi_agent_max_concurrency)
 
@@ -87,9 +95,8 @@ class CollaborationWorkflow:
         # 最多修正一次结构，不把自由文本计划直接当作可执行代码。
         for _ in range(2):
             try:
-                async with self.semaphore:
-                    async with asyncio.timeout(self.settings.supervisor_timeout_seconds):
-                        response = await self.model.ainvoke(messages)
+                async with model_slot(self.semaphore, self.settings.supervisor_timeout_seconds):
+                    response = await self.model.ainvoke(messages)
                 text = _message_text(response).strip()
                 if text.startswith("```"):
                     text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
@@ -193,14 +200,27 @@ class CollaborationWorkflow:
         for attempt in range(1, self.settings.multi_agent_max_attempts + 1):
             attempts = attempt
             try:
-                async with self.semaphore:
-                    async with asyncio.timeout(self.settings.multi_agent_task_timeout_seconds):
-                        result = await self.specialists[(task.agent, task.kind)].ainvoke(
-                            {"messages": messages},
-                            config={"recursion_limit": self.settings.agent_recursion_limit},
-                            context=context,
-                        )
+                async with model_slot(
+                    self.semaphore, self.settings.multi_agent_task_timeout_seconds
+                ):
+                    result = await self.specialists[(task.agent, task.kind)].ainvoke(
+                        {"messages": messages},
+                        config={"recursion_limit": self.settings.agent_recursion_limit},
+                        context=context,
+                    )
                 steps = _format_intermediate_steps(result["messages"])
+                facts = []
+                for step in steps:
+                    if step.tool != "lookup_order":
+                        continue
+                    try:
+                        fact = OrderFact.from_tool(
+                            json.loads(step.tool_input)["order_id"], json.loads(step.observation)
+                        )
+                    except (KeyError, TypeError, ValueError, AttributeError):
+                        continue
+                    if fact is not None:
+                        facts.append(fact)
                 output = TaskResult(
                     task_id=task.task_id,
                     agent=task.agent,
@@ -208,6 +228,7 @@ class CollaborationWorkflow:
                     attempts=attempt,
                     answer=_final_answer(result["messages"]),
                     steps=steps,
+                    order_facts=facts,
                     evidence=[step.observation[:6000] for step in steps],
                 )
                 return {"results": {task.task_id: output.model_dump()}}
@@ -249,6 +270,41 @@ class CollaborationWorkflow:
         failed = [r for r in results if r.status != "success"]
         successful = [r for r in results if r.status == "success"]
         status = "completed" if not failed else ("partial" if successful else "failed")
+        # 草稿不是受理。关键状态和确认字段用工具回执渲染，不能让汇总模型编申请号。
+        drafts = []
+        for result in successful:
+            for step in result.steps:
+                if step.tool == "submit_after_sales_request":
+                    try:
+                        receipt = json.loads(step.observation)
+                    except ValueError:
+                        continue
+                    if isinstance(receipt, dict) and receipt.get("draft_id"):
+                        drafts.append(receipt)
+        if drafts:
+            if len(drafts) == 1:
+                draft = drafts[0]
+                answer = "尚未提交售后申请。请核对草稿后通过确认接口提交：\n" + json.dumps(
+                    draft, ensure_ascii=False
+                )
+            else:
+                answer = "生成了多份确认明细，尚未提交申请。请指定唯一订单，重新准备草稿。"
+            if failed:
+                answer += "\n部分任务尚未完成。"
+            return {"messages": [AIMessage(content=answer)], "status": status}
+        verified = {f.order_id: f for r in successful for f in r.order_facts}
+        requested = comparison_orders(_message_text(state["messages"][-1]))
+        if (
+            requested
+            and not failed
+            and all(r.agent == "order" for r in results)
+            and all(
+                n in verified and (not verified[n].found or verified[n].amount is not None)
+                for n in requested
+            )
+        ):
+            answer = "订单核实记录：\n" + "\n".join(verified[n].render() for n in requested)
+            return {"messages": [AIMessage(content=answer)], "status": status}
         payload = [
             {
                 "task_id": r.task_id,
@@ -261,17 +317,16 @@ class CollaborationWorkflow:
             for r in results
         ]
         try:
-            async with self.semaphore:
-                async with asyncio.timeout(self.settings.supervisor_timeout_seconds):
-                    response = await self.model.ainvoke(
-                        [
-                            SystemMessage(content=SYNTHESIS_PROMPT),
-                            *state["messages"],
-                            HumanMessage(
-                                content="任务执行结果：\n" + json.dumps(payload, ensure_ascii=False)
-                            ),
-                        ]
-                    )
+            async with model_slot(self.semaphore, self.settings.supervisor_timeout_seconds):
+                response = await self.model.ainvoke(
+                    [
+                        SystemMessage(content=SYNTHESIS_PROMPT),
+                        *state["messages"],
+                        HumanMessage(
+                            content="任务执行结果：\n" + json.dumps(payload, ensure_ascii=False)
+                        ),
+                    ]
+                )
             answer = _message_text(response).strip()
             if not answer:
                 raise ValueError("empty supervisor answer")
@@ -289,7 +344,51 @@ class CollaborationWorkflow:
             labels = {"order": "订单", "logistics": "物流", "after_sales": "售后"}
             pending = "、".join(dict.fromkeys(labels[r.agent] for r in failed))
             answer += f"\n\n尚未完成：{pending}相关任务。未取得的结果不能作为业务判断依据。"
+        if verified:
+            answer += "\n订单核实记录：\n" + "\n".join(f.render() for f in verified.values())
         return {"messages": [AIMessage(content=answer)], "status": status}
+
+    def _route(self, state: WorkflowState):
+        last = state["messages"][-1]
+        if (
+            self.fast_orders
+            and isinstance(last, HumanMessage)
+            and explicit_orders(_message_text(last))
+        ):
+            return "direct_orders"
+        return "plan"
+
+    def _direct_orders(self, state: WorkflowState, runtime: Runtime[AgentContext]):
+        ids = explicit_orders(_message_text(state["messages"][-1]))
+        facts = []
+        for number in ids:
+            row = owned_order(self.settings, runtime.context.user_id, number)
+            facts.append(
+                OrderFact.from_tool(
+                    number,
+                    {
+                        "order_id": number,
+                        "found": row is not None,
+                        "order": asdict(row) if row else None,
+                    },
+                )
+            )
+        answer = "演示订单核实记录：\n" + "\n".join(f.render() for f in facts)
+        task = AgentTask(task_id="direct_orders", agent="order", instruction="只读订单查询")
+        result = TaskResult(
+            task_id=task.task_id,
+            agent="order",
+            status="success",
+            attempts=1,
+            answer=answer,
+            order_facts=facts,
+        )
+        return {
+            "messages": [AIMessage(content=answer)],
+            "status": "completed",
+            "plan": [task.model_dump()],
+            "results": {task.task_id: result.model_dump()},
+        }
 
     def compile(self, checkpointer):
         builder = StateGraph(WorkflowState, context_schema=AgentContext)
@@ -299,7 +398,9 @@ class CollaborationWorkflow:
             builder.add_node(name, self._worker, input_schema=WorkerInput)
             builder.add_edge(name, "schedule")
         builder.add_node("summarize", self._summarize)
-        builder.add_edge(START, "plan")
+        builder.add_node("direct_orders", self._direct_orders)
+        builder.add_conditional_edges(START, self._route, ["plan", "direct_orders"])
+        builder.add_edge("direct_orders", END)
         builder.add_edge("plan", "schedule")
         builder.add_conditional_edges(
             "schedule", self._dispatch, ["order", "logistics", "after_sales", "summarize"]

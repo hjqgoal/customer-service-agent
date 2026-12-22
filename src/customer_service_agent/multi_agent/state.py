@@ -8,6 +8,7 @@ from langgraph.graph.message import add_messages
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from customer_service_agent.models import AgentStep, TaskReport
+from customer_service_agent.multi_agent.order_facts import OrderFact
 
 AgentName = Literal["order", "logistics", "after_sales"]
 
@@ -52,6 +53,7 @@ class TaskResult(TaskReport):
 
     answer: str = ""
     evidence: list[str] = Field(default_factory=list)
+    order_facts: list[OrderFact] = Field(default_factory=list)
     steps: list[AgentStep] = Field(default_factory=list)
 
 

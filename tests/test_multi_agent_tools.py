@@ -59,7 +59,7 @@ def application_model(order_id="ORDER-1001", kind="action"):
     )
 
 
-def test_confirmed_application_is_idempotent_across_replay_and_new_turn(test_settings):
+def test_chat_confirmation_only_prepares_and_replay_keeps_draft(test_settings):
     model = application_model()
     with build(test_settings, model) as agent:
         first = agent.ask(
@@ -71,11 +71,12 @@ def test_confirmed_application_is_idempotent_across_replay_and_new_turn(test_set
         )
     a = json.loads(first.intermediate_steps[-1].observation)
     b = json.loads(next_turn.intermediate_steps[-1].observation)
-    assert a["application_id"] == b["application_id"]
-    assert a["source"] == "demo"
+    assert a["status"] == b["status"] == "confirmation_required"
+    assert a["draft_id"] != b["draft_id"]
+    assert a["draft_id"] in first.answer and repeat.answer == first.answer
     assert not repeat.intermediate_steps  # 回执中有轨迹，普通 API 返回仍应隐藏它。
     with sqlite3.connect(test_settings.after_sales_db_file) as connection:
-        assert connection.execute("SELECT count(*) FROM after_sales_requests").fetchone()[0] == 1
+        assert connection.execute("SELECT count(*) FROM after_sales_requests").fetchone()[0] == 0
 
 
 def test_unpaid_order_cannot_create_refund_application(test_settings):

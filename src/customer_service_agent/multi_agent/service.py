@@ -17,6 +17,7 @@ from customer_service_agent.memory import (
     CustomerProfileRepository,
 )
 from customer_service_agent.models import ChatRequest, ChatResponse, TaskReport
+from customer_service_agent.multi_agent.budget import deadline
 from customer_service_agent.multi_agent.request_store import RequestStore
 from customer_service_agent.multi_agent.specialists import build_specialists
 from customer_service_agent.multi_agent.state import TaskResult
@@ -33,12 +34,14 @@ class MultiAgentCustomerService:
         profile_repository: CustomerProfileRepository,
         *,
         rag_service: RAGService | None = None,
+        builtin_order_source: bool = False,
     ) -> None:
         self.settings = settings
         self.llm = model
         self.profile_repository = profile_repository
         # 由工厂创建的 RAG 服务归本服务所有，close 时一并释放；外部注入的工具自行管理。
         self.rag_service = rag_service
+        self.builtin_order_source = builtin_order_source
         self.requests = RequestStore(
             settings.multi_agent_db_file, settings.sqlite_busy_timeout_seconds
         )
@@ -77,6 +80,7 @@ class MultiAgentCustomerService:
                 self.profile_repository,
             )
             self.graph = self.workflow.compile(self.saver)
+            self.workflow.fast_orders = self.builtin_order_source and self.settings.order_fast_path
         except BaseException:
             await self._connection.close()
             raise
@@ -99,9 +103,13 @@ class MultiAgentCustomerService:
             raise RuntimeError("Agent 已关闭")
         current = asyncio.current_task()
         self._active_requests.add(current)
+        token = deadline.set(
+            asyncio.get_running_loop().time() + self.settings.request_budget_seconds
+        )
         try:
             return await self._ask(request, include_trace)
         finally:
+            deadline.reset(token)
             self._active_requests.discard(current)
 
     async def _ask(self, request: ChatRequest, include_trace: bool) -> ChatResponse:
@@ -109,7 +117,20 @@ class MultiAgentCustomerService:
         user_id = request.user_id or session_id
         request_id = request.request_id or uuid.uuid4().hex
         config = {"configurable": {"thread_id": session_id}, "recursion_limit": 32}
-        async with self._session_locks[hash(session_id) % len(self._session_locks)]:
+        lock = self._session_locks[hash(session_id) % len(self._session_locks)]
+        try:
+            async with asyncio.timeout_at(deadline.get()):
+                await lock.acquire()
+        except TimeoutError:
+            return ChatResponse(
+                session_id=session_id,
+                user_id=user_id,
+                request_id=request_id,
+                mode="multi",
+                status="failed",
+                answer="会话排队超时，本次尚未执行。",
+            )
+        try:
             cached = await self._blocking(
                 self.requests.claim,
                 session_id,
@@ -126,13 +147,32 @@ class MultiAgentCustomerService:
                 # 进程可能在图完成之后、写回执之前退出，此时直接补写回执。
                 result = snapshot.values
             else:
-                if not continuing:
+                if (
+                    not continuing
+                    and sum(
+                        isinstance(m, HumanMessage) for m in snapshot.values.get("messages", [])
+                    )
+                    >= self.settings.memory_recent_turns
+                ):
                     # 原摘要模块是同步的，放在线程中运行；异步 saver 支持跨线程同步桥接。
                     # 摘要同样可能调用模型，因此也计入全局并发上限。
-                    async with self.workflow.semaphore:
-                        await self._blocking(
-                            self.compactor.compact_before_new_turn, self.graph, config
+                    try:
+                        async with asyncio.timeout_at(deadline.get()):
+                            async with self.workflow.semaphore:
+                                await self._blocking(
+                                    self.compactor.compact_before_new_turn, self.graph, config
+                                )
+                    except TimeoutError:
+                        response = ChatResponse(
+                            session_id=session_id,
+                            user_id=user_id,
+                            request_id=request_id,
+                            mode="multi",
+                            status="failed",
+                            answer="整理上下文时超时，本次业务尚未执行。",
                         )
+                        await self._blocking(self.requests.complete, response)
+                        return response
                 inputs = (
                     None
                     if continuing
@@ -171,6 +211,8 @@ class MultiAgentCustomerService:
             )
             await self._blocking(self.requests.complete, response)
             return self._public_response(response, include_trace)
+        finally:
+            lock.release()
 
     def ask(
         self,

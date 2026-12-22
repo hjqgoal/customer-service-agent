@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import time
 import uuid
 from pathlib import Path
 from typing import Literal
@@ -12,6 +13,7 @@ from langchain_core.tools import BaseTool
 from customer_service_agent.config import Settings
 from customer_service_agent.infrastructure.sqlite import sqlite_connection
 from customer_service_agent.memory import AgentContext
+from customer_service_agent.multi_agent.order_facts import owned_order
 from customer_service_agent.tools.order_tool import DEFAULT_ORDER_REPOSITORY, OrderRepository
 from customer_service_agent.tools.ticket_tool import TicketPriority, TicketRepository
 
@@ -44,6 +46,78 @@ class AfterSalesRepository:
                 ON after_sales_requests(user_id, order_id, request_type)
                 WHERE status = 'submitted'
             """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS after_sales_drafts (
+                    id TEXT PRIMARY KEY, user_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                    order_id TEXT NOT NULL, action TEXT NOT NULL, amount_fen INTEGER,
+                    reason TEXT NOT NULL, expires INTEGER NOT NULL, state TEXT NOT NULL,
+                    receipt TEXT
+                )
+            """)
+
+    def prepare(self, settings, user, session, number, action, reason):
+        number = number.strip().upper()
+        row = owned_order(settings, user, number)
+        if not row or not row.paid or row.status == "退款处理中":
+            raise ValueError("未找到可申请的订单")
+        if action not in ("refund", "return", "exchange") or not 1 <= len(reason.strip()) <= 1000:
+            raise ValueError("无效的售后动作或原因")
+        draft = uuid.uuid4().hex
+        amount = None if action == "exchange" else row.amount_fen
+        if action != "exchange" and amount is None:
+            raise ValueError("订单金额未核实")
+        expires = int(time.time()) + settings.draft_ttl_seconds
+        with self._connection() as c:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute(
+                "UPDATE after_sales_drafts SET state='replaced' WHERE user_id=? "
+                "AND session_id=? AND state='pending'",
+                (user, session),
+            )
+            c.execute(
+                "INSERT INTO after_sales_drafts VALUES(?,?,?,?,?,?,?,?, 'pending', NULL)",
+                (draft, user, session, number, action, amount, reason.strip(), expires),
+            )
+        return dict(
+            draft_id=draft,
+            order_id=number,
+            request_type=action,
+            amount_fen=amount,
+            reason=reason.strip(),
+            expires=expires,
+            status="confirmation_required",
+        )
+
+    def confirm(self, settings, user, session, draft, number, action, amount):
+        # 提交与消费草稿同一事务。崩溃后要么均未生效，要么可读回同一回执。
+        with self._connection() as c:
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute(
+                "SELECT order_id,action,amount_fen,reason,expires,state,receipt "
+                "FROM after_sales_drafts WHERE id=? AND user_id=? AND session_id=?",
+                (draft, user, session),
+            ).fetchone()
+            if not row or row[:3] != (number, action, amount):
+                raise ValueError("确认明细不匹配，请重新预览")
+            order = owned_order(settings, user, number)
+            if not order:
+                raise ValueError("未找到可查看的订单")
+            if row[5] == "confirmed":
+                return row[6]
+            if row[5] != "pending" or row[4] <= time.time():
+                raise ValueError("草稿已过期或被替换")
+            if (
+                not order.paid
+                or order.status == "退款处理中"
+                or (action != "exchange" and order.amount_fen != amount)
+            ):
+                raise ValueError("订单已变化，请重新预览")
+            receipt = self._create(c, draft, user, number, action, row[3])
+            c.execute(
+                "UPDATE after_sales_drafts SET state='confirmed', receipt=? WHERE id=?",
+                (receipt, draft),
+            )
+            return receipt
 
     def _connection(self):
         return sqlite_connection(self.path, busy_timeout_seconds=self.timeout)
@@ -53,26 +127,32 @@ class AfterSalesRepository:
     ) -> str:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute(
-                "SELECT id FROM after_sales_requests WHERE operation_key = ? OR "
-                "(user_id = ? AND order_id = ? AND request_type = ? AND status = 'submitted')",
-                (key, user_id, order_id, request_type),
-            ).fetchone()
-            if row:
-                return str(row[0])
-            application_id = f"DEMO-AS-{uuid.uuid4().hex[:12].upper()}"
-            connection.execute(
-                "INSERT INTO after_sales_requests "
-                "(id, operation_key, user_id, order_id, request_type, reason) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (application_id, key, user_id, order_id, request_type, reason),
-            )
-            return application_id
+            return self._create(connection, key, user_id, order_id, request_type, reason)
+
+    @staticmethod
+    def _create(connection, key, user_id, order_id, request_type, reason):
+        row = connection.execute(
+            "SELECT id FROM after_sales_requests WHERE operation_key = ? OR "
+            "(user_id = ? AND order_id = ? AND request_type = ? AND status = 'submitted')",
+            (key, user_id, order_id, request_type),
+        ).fetchone()
+        if row:
+            return str(row[0])
+        application_id = f"DEMO-AS-{uuid.uuid4().hex[:12].upper()}"
+        connection.execute(
+            "INSERT INTO after_sales_requests "
+            "(id, operation_key, user_id, order_id, request_type, reason) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (application_id, key, user_id, order_id, request_type, reason),
+        )
+        return application_id
 
 
 def build_after_sales_tools(
     settings: Settings,
     orders: OrderRepository = DEFAULT_ORDER_REPOSITORY,
+    *,
+    fixture_replay: bool = False,
 ) -> list[BaseTool]:
     applications = AfterSalesRepository(
         settings.after_sales_db_file,
@@ -90,10 +170,23 @@ def build_after_sales_tools(
         reason: str,
         runtime: ToolRuntime[AgentContext],
     ) -> str:
-        """创建已由用户确认的模拟售后申请，不执行真实退款、不代表审核通过。"""
+        """准备模拟售后确认明细，不支付；用户必须通过确认接口核对并提交。"""
         if not runtime.context.confirm_action:
             return json.dumps({"status": "confirmation_required", "message": "请先确认提交申请"})
         normalized = order_id.strip().upper()
+        if not fixture_replay:
+            try:
+                result = applications.prepare(
+                    settings,
+                    runtime.context.user_id,
+                    runtime.context.session_id,
+                    normalized,
+                    request_type,
+                    reason,
+                )
+            except ValueError as exc:
+                result = {"status": "rejected", "message": str(exc)}
+            return json.dumps(result, ensure_ascii=False)
         order = orders.get(normalized)
         if order is None or not order.paid or order.status == "退款处理中":
             return json.dumps(
